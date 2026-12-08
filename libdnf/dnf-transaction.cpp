@@ -453,6 +453,53 @@ dnf_transaction_check_untrusted(DnfTransaction *transaction, HyGoal goal, GError
 } CATCH_TO_GERROR(FALSE)
 
 /**
+ * dnf_transaction_relax_verify_level:
+ * @transaction: Transaction
+ *
+ * rpm >= 6.0 defaults to %_pkgverify_level "all", so rpmtsRun() rejects
+ * unsigned packages and packages signed by a key missing from the
+ * transaction keyring. Drop the signature requirement for the elements
+ * whose package dnf_transaction_gpgcheck_package() lets through unsigned:
+ * packages from a repo with gpgcheck disabled and local packages, unless
+ * the transaction is DNF_TRANSACTION_FLAG_ONLY_TRUSTED. Other elements
+ * keep rpm's level.
+ *
+ * rpm before 6.0 has no per-element level, but there the default level
+ * only requires digests.
+ */
+static void
+dnf_transaction_relax_verify_level(DnfTransaction *transaction)
+{
+#ifdef HAVE_RPMTE_SETVFYLEVEL
+    DnfTransactionPrivate *priv = GET_PRIVATE(transaction);
+
+    if ((priv->flags & DNF_TRANSACTION_FLAG_ONLY_TRUSTED) > 0)
+        return;
+
+    /* the element key is the filename passed to rpmtsAdd*Element() */
+    g_autoptr(GHashTable) unsigned_ok = g_hash_table_new(g_str_hash, g_str_equal);
+    for (guint i = 0; i < priv->install->len; i++) {
+        auto pkg = static_cast< DnfPackage * >(g_ptr_array_index(priv->install, i));
+        DnfRepo *repo = dnf_package_get_repo(pkg);
+        const gchar *filename = dnf_package_get_filename(pkg);
+        if (filename != NULL && (repo == NULL || !dnf_repo_get_gpgcheck(repo)))
+            g_hash_table_add(unsigned_ok, (gpointer) filename);
+    }
+    if (g_hash_table_size(unsigned_ok) == 0)
+        return;
+
+    rpmtsi iter = rpmtsiInit(priv->ts);
+    rpmte te;
+    while ((te = rpmtsiNext(iter, TR_ADDED)) != NULL) {
+        auto key = static_cast< const gchar * >(rpmteKey(te));
+        if (key != NULL && g_hash_table_contains(unsigned_ok, key))
+            rpmteSetVfyLevel(te, rpmteVfyLevel(te) & ~RPMSIG_SIGNATURE_TYPE);
+    }
+    rpmtsiFree(iter);
+#endif
+}
+
+/**
  * dnf_find_pkg_from_header:
  **/
 static DnfPackage *
@@ -1264,6 +1311,7 @@ dnf_transaction_commit(DnfTransaction *transaction, HyGoal goal, DnfState *state
         if (!ret)
             goto out;
     }
+    dnf_transaction_relax_verify_level(transaction);
 
     /* this section done */
     ret = dnf_state_done(state, error);
